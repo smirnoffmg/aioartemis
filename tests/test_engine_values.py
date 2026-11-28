@@ -1,6 +1,6 @@
 from typing import Any
 
-from proton import Message, ulong
+from proton import UNDESCRIBED, Array, Data, Described, Message, symbol, ulong
 
 from aioartemis._engine import message_fields, owned
 
@@ -41,6 +41,8 @@ def test_header_and_property_fields_are_read() -> None:
         content_type="application/json",
         group_id="customer-7",
         priority=7,
+        ttl=60,
+        durable=True,
         annotations={"x-opt-ORIG-ADDRESS": "orders"},
     )
 
@@ -53,6 +55,8 @@ def test_header_and_property_fields_are_read() -> None:
     assert fields["content_type"] == "application/json"
     assert fields["group_id"] == "customer-7"
     assert fields["priority"] == 7
+    assert fields["ttl"] == 60
+    assert fields["durable"] is True
     assert fields["annotations"] == {"x-opt-ORIG-ADDRESS": "orders"}
 
 
@@ -67,17 +71,7 @@ def test_absent_fields_are_none() -> None:
     assert fields["group_id"] is None
     assert fields["annotations"] == {}
     assert fields["priority"] == 4, "the AMQP default"
-
-
-def test_ttl_and_durability_are_read() -> None:
-    fields = message_fields(decoded(body="b", ttl=60, durable=True))
-    assert fields["ttl"] == 60
-    assert fields["durable"] is True
-
-
-def test_no_ttl_reads_as_none() -> None:
-    fields = message_fields(decoded(body="b"))
-    assert fields["ttl"] is None
+    assert fields["ttl"] is None, "proton reports no ttl as inf"
     assert fields["durable"] is False
 
 
@@ -85,3 +79,23 @@ def test_ulong_annotation_key_stays_a_number() -> None:
     fields = message_fields(decoded(body="b", annotations={ulong(3): "reserved", "x-opt-a": 1}))
     assert fields["annotations"] == {3: "reserved", "x-opt-a": 1}
     assert type(next(iter(fields["annotations"]))) is int
+
+
+def test_binary_values_inside_arrays_and_described_values_are_copied() -> None:
+    undescribed: Any = UNDESCRIBED  # proton's annotations do not admit its own constant
+    message = decoded(
+        body=[
+            Array(undescribed, Data.BINARY, b"aa", b"bb"),
+            Described(symbol("x"), [b"in-described"]),
+        ]
+    )
+    array, described = owned(message.body)
+
+    assert type(array) is Array
+    assert list(array.elements) == [b"aa", b"bb"]
+    assert all(type(e) is bytes for e in array.elements)
+    assert type(described) is Described
+    assert described.descriptor == symbol("x")
+    assert isinstance(described.value, list)
+    assert described.value == [b"in-described"]
+    assert type(described.value[0]) is bytes

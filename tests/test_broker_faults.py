@@ -180,3 +180,34 @@ async def test_header_property_and_annotation_fields_are_sent() -> None:
     assert sent.annotations is not None
     assert sent.annotations == {"x-opt-delivery-delay": 1000}
     assert all(type(key) is symbol for key in sent.annotations), "AMQP requires symbol keys"
+
+
+async def test_cancelled_send_waiting_for_credit_never_reaches_the_broker() -> None:
+    with fake_peer(credit=0) as peer:
+        async with Client([url_of(peer)]) as client:
+            cancelled = asyncio.create_task(client.send("q", "cancelled"))
+            await asyncio.sleep(0.2)
+            cancelled.cancel()
+            with suppress(asyncio.CancelledError):
+                await cancelled
+            kept = asyncio.create_task(client.send("q", "kept"))
+            await asyncio.sleep(0.2)
+
+            peer.grant(5)
+            await asyncio.wait_for(kept, 5)
+            await asyncio.sleep(0.2)  # the cancelled one, if it went out, arrives meanwhile
+
+    assert peer.received == ["kept"]
+
+
+async def test_client_closed_before_entering_starts_nothing() -> None:
+    with fake_peer() as peer:
+        client = Client([url_of(peer)])
+        await client.aclose()
+
+        with pytest.raises(ClientClosed):
+            await asyncio.wait_for(client.__aenter__(), 5)
+        await asyncio.sleep(0.3)
+
+        assert not proton_threads()
+        assert peer.connections == 0

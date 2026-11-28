@@ -8,7 +8,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any
 
-from proton import Condition, Connection, Event, Handler, Message
+from proton import Condition, Connection, Event, Handler, Link, Message
 from proton.handlers import MessagingHandler
 from proton.reactor import ApplicationEvent, Container, EventInjector
 
@@ -30,7 +30,7 @@ class FakePeer(MessagingHandler):
     lists addresses whose links are refused the way Artemis does it: an
     attach without a terminus, then a detach carrying the error. ``credit``
     is how many messages a client may send before it waits; 0 holds every
-    send in the client's backlog.
+    send in the client's backlog until ``grant`` gives credit.
     """
 
     def __init__(
@@ -50,6 +50,7 @@ class FakePeer(MessagingHandler):
         self.open_connections: set[Connection] = set()
         self.received: list[Any] = []
         self.messages: list[Message] = []
+        self._receivers: list[Link] = []
         self._close_with = close_with
         self._close_after = close_after
         self._close_every = close_every
@@ -88,6 +89,8 @@ class FakePeer(MessagingHandler):
         if _address(link) not in self._refuse:
             link.source.copy(link.remote_source)
             link.target.copy(link.remote_target)
+        if link.is_receiver:
+            self._receivers.append(link)
 
     def on_link_opened(self, event: Event) -> None:
         # A refused link is answered without a terminus (it was not copied
@@ -101,6 +104,15 @@ class FakePeer(MessagingHandler):
     def on_message(self, event: Event) -> None:
         self.received.append(event.message.body)
         self.messages.append(event.message)
+
+    def grant(self, credit: int) -> None:
+        """Give every link a client sends on ``credit`` more; safe from any thread."""
+        self._credit_to_grant = credit
+        self._injector.trigger(ApplicationEvent("grant_credit"))
+
+    def on_grant_credit(self, event: Event) -> None:
+        for link in self._receivers:
+            link.flow(self._credit_to_grant)
 
     def stop(self) -> None:
         """Safe to call from any thread."""

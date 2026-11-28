@@ -22,7 +22,20 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
-from proton import Condition, Connection, Data, Delivery, Event, Handler, Link, Message, symbol, ulong
+from proton import (
+    Array,
+    Condition,
+    Connection,
+    Data,
+    Delivery,
+    Described,
+    Event,
+    Handler,
+    Link,
+    Message,
+    symbol,
+    ulong,
+)
 from proton._handlers import ConnectionBoundEvent
 from proton._reactor import Task
 from proton.handlers import IOHandler, MessagingHandler
@@ -683,6 +696,12 @@ def owned(value: Any) -> Any:
         return {owned(k): owned(v) for k, v in value.items()}
     if isinstance(value, list):
         return [owned(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(owned(v) for v in value)
+    if isinstance(value, Array):
+        return Array(value.descriptor, value.type, *(owned(v) for v in value.elements))
+    if isinstance(value, Described):
+        return Described(owned(value.descriptor), owned(value.value))
     return value
 
 

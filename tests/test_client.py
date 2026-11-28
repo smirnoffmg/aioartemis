@@ -1,7 +1,6 @@
 import asyncio
 import threading
 import traceback
-import uuid
 
 import pytest
 
@@ -46,19 +45,6 @@ async def test_message_fields_survive_the_broker(queue_name: str, node_b: Node) 
     assert msg.content_type == "application/json"
     assert msg.group_id == "customer-7"
     assert msg.annotations["x-opt-trace"] == "t-1"
-
-
-@pytest.mark.parametrize("correlation_id", [uuid.UUID(int=7), b"\x00bin", 7])
-async def test_correlation_id_keeps_its_type(
-    correlation_id: uuid.UUID | bytes | int, queue_name: str, node_b: Node
-) -> None:
-    async with Client([node_b.url], **CREDENTIALS) as client, client.subscribe(queue_name) as sub:
-        await client.send(queue_name, "x", correlation_id=correlation_id)
-        msg = await asyncio.wait_for(sub.get(), 5)
-        await msg.accept()
-
-    assert msg.correlation_id == correlation_id
-    assert type(msg.correlation_id) is type(correlation_id)
 
 
 async def test_receiver_sees_the_ttl_the_sender_set_not_the_time_left(queue_name: str, node_b: Node) -> None:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import logging
+import math
 import threading
 import uuid
 from collections import deque
@@ -222,7 +223,11 @@ class Client:
             beyond it raises `SendBacklogFull` at once. `None` removes the limit.
 
     Raises:
-        ValueError: `urls` is empty, or `max_pending_sends` is below 1.
+        ValueError: `urls` is empty, or a setting is out of range: the timings
+            must be finite, `connect_timeout`, `open_timeout` and
+            `reconnect_base` above 0, `reconnect_max` at least
+            `reconnect_base`, `heartbeat` at most about 49.7 days, and
+            `max_pending_sends` an integer of at least 1.
         RuntimeError: An `amqps://` URL was given, but python-qpid-proton was built
             without OpenSSL.
     """
@@ -245,8 +250,17 @@ class Client:
     ) -> None:
         if not urls:
             raise ValueError("at least one url is required")
-        if max_pending_sends is not None and max_pending_sends < 1:
-            raise ValueError("max_pending_sends must be at least 1")
+        if max_pending_sends is not None and not _is_int(max_pending_sends, 1):
+            raise ValueError("max_pending_sends must be an integer of at least 1")
+        if heartbeat is not None:
+            _check_seconds("heartbeat", heartbeat, 0, _MAX_MILLIS)
+        _check_seconds("connect_timeout", connect_timeout, 0, math.inf, above_minimum=True)
+        _check_seconds("open_timeout", open_timeout, 0, math.inf, above_minimum=True)
+        _check_seconds("close_timeout", close_timeout, 0, math.inf)
+        _check_seconds("reconnect_base", reconnect_base, 0, math.inf, above_minimum=True)
+        _check_seconds("reconnect_max", reconnect_max, reconnect_base, math.inf)
+        if auth_retry_window is not None:
+            _check_seconds("auth_retry_window", auth_retry_window, 0, math.inf)
         if any(url.startswith("amqps://") for url in urls) and not SSL.present():
             # python-qpid-proton builds without TLS, silently, when the OpenSSL headers
             # are missing; amqps:// would otherwise fail later on the engine thread.
@@ -309,11 +323,13 @@ class Client:
                 message includes the last error.
             AuthenticationFailed: The credentials were refused, and kept being
                 refused for `auth_retry_window` if one is set.
-            ClientClosed: `aclose` was called while connecting.
+            ClientClosed: `aclose` was called before or while connecting.
             RuntimeError: The client was already entered once.
         """
         if self._thread is not None:
             raise RuntimeError("a Client can be entered only once")
+        if self._closed:
+            raise ClientClosed("client closed")
         self._loop = asyncio.get_running_loop()
         engine = self._engine = Engine(self._config, _Listener(self), shuffle=self._shuffle)
         self._thread = threading.Thread(target=self._run, args=(engine,), name=_THREAD_NAME, daemon=True)
@@ -519,10 +535,10 @@ class Client:
         Raises:
             LinkRefused: The broker refused the subscription.
             ClientClosed: The client was closed.
-            ValueError: `prefetch` is below 1.
+            ValueError: `prefetch` is not an integer from 1 to 2**31 - 1.
         """
-        if prefetch < 1:
-            raise ValueError("prefetch must be at least 1")
+        if not _is_int(prefetch, 1, 2**31 - 1):
+            raise ValueError(f"prefetch must be an integer from 1 to 2**31 - 1, not {prefetch!r}")
         engine = self._usable_engine()
         subscription = Subscription(self)
         subscription_id = next(self._subscription_ids)
@@ -676,9 +692,26 @@ def _call_soon(loop: asyncio.AbstractEventLoop, callback: Any, *args: Any) -> No
         loop.call_soon_threadsafe(callback, *args)
 
 
-# AMQP carries a ttl as whole milliseconds in a uint; proton reads 0 as "no ttl".
+# AMQP carries a ttl, like the idle timeout behind the heartbeat, as whole
+# milliseconds in a uint; proton reads a ttl of 0 as "no ttl".
+_MAX_MILLIS = (2**32 - 1) / 1000
 _MIN_TTL = 0.001
-_MAX_TTL = (2**32 - 1) / 1000
+_MAX_TTL = _MAX_MILLIS
+
+
+def _is_int(value: Any, minimum: int, maximum: float = math.inf) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and minimum <= value <= maximum
+
+
+def _check_seconds(
+    name: str, value: float, minimum: float, maximum: float, *, above_minimum: bool = False
+) -> None:
+    """A bad timing setting would otherwise kill the proton thread or make it
+    reconnect in a tight loop."""
+    low_ok = value > minimum if above_minimum else value >= minimum
+    if not (math.isfinite(value) and low_ok and value <= maximum):
+        bound = "above" if above_minimum else "at least"
+        raise ValueError(f"{name} must be a finite number of seconds {bound} {minimum}, not {value}")
 
 
 def _check_id(name: str, value: Any) -> None:
