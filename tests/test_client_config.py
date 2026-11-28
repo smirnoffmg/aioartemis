@@ -33,6 +33,7 @@ def test_plain_amqp_does_not_need_tls_support(monkeypatch: pytest.MonkeyPatch) -
         ("auth_retry_window", {"auth_retry_window": -1}),
         ("max_pending_sends", {"max_pending_sends": True}),
         ("send_timeout", {"send_timeout": 0}),
+        ("send_timeout", {"send_timeout": True}),
     ],
 )
 def test_setting_the_engine_cannot_work_with_is_refused(name: str, setting: dict[str, Any]) -> None:

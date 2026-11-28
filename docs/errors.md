@@ -9,7 +9,7 @@ exceptions instead, so `except ArtemisError` does not catch them; they are liste
 | Exception | Raised by | Means | What to do |
 | --- | --- | --- | --- |
 | `SendOutcomeUnknown` (retryable) | `send` | The message was handed to the broker, and the broker did not answer: the broker detached the address's link, the client closed, or the send's `timeout` passed. The message may or may not have arrived. | Retry with `message_id=error.message_id`; consumers deduplicate by it. Artemis does not, unless the message also carries `_AMQ_DUPL_ID`; see [Deduplicating](guarantees.md#deduplicating). After a timeout the broker may still take the original, so retry after a delay. |
-| `ConnectionLost` (a `SendOutcomeUnknown`) | `send` | The connection dropped after the message was handed to the broker and before it answered. | As for `SendOutcomeUnknown`. The client reconnects by itself; the retry goes out over the new connection, possibly to another node. |
+| `ConnectionLost` (a `SendOutcomeUnknown`) | `send` | The connection dropped after the message was handed to the broker and before it answered. | As for `SendOutcomeUnknown`. Unless the client is closing, it reconnects by itself, and the retry goes out over the new connection, possibly to another node. |
 | `SendTimedOut` (retryable) | `send` | The send's `timeout` (the client's `send_timeout`, 30 s by default) passed while the message waited to be handed to the broker, usually because no node is reachable. Nothing was sent. | Send it again later, or shed the load. |
 | `SendRejected` | `send` | The broker refused the message; the reason is in the error text. | Fix the cause; resending unchanged fails again. |
 | `SendReleased` (retryable) | `send` | The broker did not take the message. | Safe to send again. |

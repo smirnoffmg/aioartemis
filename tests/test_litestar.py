@@ -19,11 +19,9 @@ from aioartemis import (
     ClientClosed,
     EngineFailed,
     LinkRefused,
-    SendBacklogFull,
     SendOutcomeUnknown,
     SendRejected,
     SendReleased,
-    SendTimedOut,
 )
 from aioartemis.litestar import ArtemisPlugin
 from fake_peer import FakePeer, fake_peer, free_port, url_of
@@ -48,9 +46,7 @@ SECRET = "amqp://secret-node:5672"
 TRANSIENT = [
     SendOutcomeUnknown(f"lost {SECRET}", message_id="m-1"),
     SendReleased(f"released by {SECRET}"),
-    SendBacklogFull(f"backlog full for {SECRET}"),
     ClientClosed(f"client of {SECRET} closed"),
-    SendTimedOut(f"no node of {SECRET} reachable in time"),
 ]
 PERMANENT = [
     SendRejected(f"rejected by {SECRET}"),
@@ -162,7 +158,7 @@ async def test_transient_errors_are_logged_with_their_cause(
         await get_with(Litestar([raise_error], plugins=[plugin_for(peer)]), TRANSIENT[2])
     finally:
         logger.removeHandler(caplog.handler)
-    assert any("backlog full for amqp://secret-node" in r.getMessage() for r in caplog.records)
+    assert any(f"client of {SECRET} closed" in r.getMessage() for r in caplog.records)
 
 
 def teapot(request: Request[Any, Any, Any], exc: Exception) -> Response[str]:

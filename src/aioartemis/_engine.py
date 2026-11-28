@@ -118,7 +118,7 @@ class Listener(Protocol):
     def error(self, reason: str) -> None: ...
 
 
-@dataclass
+@dataclass(eq=False)  # found by identity: comparing fields would scan every queued body
 class PendingSend:
     encoded: bytes
     message_id: Any
@@ -284,11 +284,13 @@ class Engine(MessagingHandler):
             unknown = SendOutcomeUnknown(f"no answer from the broker within {after}s", item.message_id)
             item.outcome.fail(unknown)
             item.abandoned = True
+            self._finish_drain_if_idle()
 
     def forget(self, address: str, routing: Routing, item: PendingSend) -> None:
         sender = self._senders.get((address, routing))
         if sender is not None and item in sender.pending:
             sender.pending.remove(item)
+        self._finish_drain_if_idle()
 
     def subscribe(self, subscription: _Subscription) -> None:
         if subscription.opened is not None and self._refuse_when_closing(subscription.opened):
@@ -628,6 +630,7 @@ class Engine(MessagingHandler):
                 item.outcome.fail(error)
             for item in owner.in_flight.values():
                 item.outcome.fail(SendOutcomeUnknown(f"outcome unknown: {error}", item.message_id))
+            self._finish_drain_if_idle()
         elif isinstance(owner, _Subscription):
             self._subscriptions.pop(owner.id, None)
             if owner.opened is not None:
@@ -657,8 +660,7 @@ class Engine(MessagingHandler):
             item.outcome.ok(item.message_id)
         else:
             item.outcome.fail(error)
-        if self._drain_timer is not None and not self._in_flight():
-            self._close()
+        self._finish_drain_if_idle()
 
     def _top_up(self, subscription: _Subscription) -> None:
         link = subscription.link
@@ -696,6 +698,10 @@ class Engine(MessagingHandler):
             else:
                 subscription.fail(error)
         self._subscriptions.clear()
+
+    def _finish_drain_if_idle(self) -> None:
+        if self._drain_timer is not None and not self._in_flight():
+            self._close()
 
     def _in_flight(self) -> bool:
         """Whether a caller still waits for the broker's answer to a send."""

@@ -40,8 +40,9 @@ class SendOutcomeUnknown(RetryableError):
 
 class ConnectionLost(SendOutcomeUnknown):
     """The connection dropped after the message was handed to the broker and
-    before the broker answered. The client reconnects by itself; a retry goes out
-    over the new connection, possibly to another node."""
+    before the broker answered. Unless the client is closing, it reconnects by
+    itself, and a retry goes out over the new connection, possibly to another
+    node."""
 
 
 class SendTimedOut(RetryableError):

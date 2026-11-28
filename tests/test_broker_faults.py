@@ -259,7 +259,8 @@ async def test_close_waits_for_the_broker_to_answer_sends_it_holds() -> None:
         peer.accept_all()
 
         assert await asyncio.wait_for(sending, 5) == "m-1"
-        await asyncio.wait_for(closing, 5)
+        # Well before close_timeout: the close ends with the last answer, not on the timer.
+        await asyncio.wait_for(closing, 1)
 
 
 async def test_close_gives_up_on_unanswered_sends_after_close_timeout() -> None:
@@ -291,3 +292,58 @@ async def test_close_does_not_wait_for_sends_the_caller_gave_up_on() -> None:
         await asyncio.wait_for(client.aclose(), 10)
 
     assert time.monotonic() - started < 1
+
+
+@pytest.mark.parametrize("give_up", ["timeout", "cancel"])
+async def test_close_ends_once_the_last_waiting_caller_gives_up(give_up: str) -> None:
+    with fake_peer(answer=False) as peer:
+        client = Client([url_of(peer)], close_timeout=5)
+        await client.__aenter__()
+        timeout = 0.5 if give_up == "timeout" else None
+        sending = asyncio.create_task(client.send("q", "held", timeout=timeout))
+        async with asyncio.timeout(5):
+            while not peer.received:
+                await asyncio.sleep(0.05)
+
+        started = time.monotonic()
+        closing = asyncio.create_task(client.aclose())
+        await asyncio.sleep(0.1)
+        if give_up == "cancel":
+            sending.cancel()
+        with suppress(SendOutcomeUnknown, asyncio.CancelledError):
+            await sending
+        await asyncio.wait_for(closing, 10)
+
+    assert time.monotonic() - started < 1.5
+
+
+async def test_cancelled_send_leaves_nothing_outstanding() -> None:
+    # Every outstanding future gets ClientClosed on close; one nobody awaits any
+    # more is logged by asyncio as "Future exception was never retrieved".
+    with fake_peer(credit=0) as peer:
+        async with Client([url_of(peer)]) as client:
+            sending = asyncio.create_task(client.send("q", "x"))
+            await asyncio.sleep(0.2)
+            sending.cancel()
+            with suppress(asyncio.CancelledError):
+                await sending
+
+            assert not client._outstanding
+
+
+async def test_second_close_waits_for_the_first() -> None:
+    with fake_peer(answer=False) as peer:
+        client = Client([url_of(peer)], close_timeout=1)
+        await client.__aenter__()
+        sending = asyncio.create_task(client.send("q", "held"))
+        async with asyncio.timeout(5):
+            while not peer.received:
+                await asyncio.sleep(0.05)
+
+        first = asyncio.create_task(client.aclose())
+        await asyncio.sleep(0.1)
+        await asyncio.wait_for(client.aclose(), 5)
+
+        assert first.done(), "the second close returned while the first still waited"
+        with suppress(SendOutcomeUnknown):
+            await sending

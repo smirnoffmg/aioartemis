@@ -204,8 +204,9 @@ class Client:
             connection before raising `TimeoutError`.
         open_timeout: Seconds a single node may take to open a connection before
             the client gives up on it and tries the next one.
-        close_timeout: Seconds closing waits for the broker to confirm before
-            dropping the connection.
+        close_timeout: Seconds closing waits, in all, for the broker to answer
+            the sends it holds and to confirm the close, before dropping the
+            connection.
         reconnect_base: Seconds of the first backoff step between passes over
             the nodes.
         reconnect_max: Cap of the backoff, in seconds. A connection must also
@@ -298,6 +299,7 @@ class Client:
         self._failed = asyncio.Event()
         self._closed = False
         self._closing = asyncio.Event()
+        self._close_done = asyncio.Event()
         self._last_error: str | None = None
         self._live_epoch: int | None = None
         self._outstanding: set[asyncio.Future[Any]] = set()
@@ -372,23 +374,29 @@ class Client:
     async def aclose(self) -> None:
         """Close the client; leaving `async with` does this. Idempotent.
 
-        Sends still waiting to be transmitted fail with `ClientClosed`, sends
-        awaiting the broker's answer with `SendOutcomeUnknown`, and subscriptions
-        with `ClientClosed`. Waits at most `close_timeout` plus two seconds.
+        Sends not yet handed to the broker and subscriptions fail with
+        `ClientClosed`. Sends the broker holds get up to `close_timeout` for its
+        answer; those it does not answer in time raise `SendOutcomeUnknown`. A
+        second call waits for the first. Waits at most `close_timeout` plus two
+        seconds.
         """
         if self._closed:
+            await self._close_done.wait()
             return
         self._closed = True
         self._closing.set()
-        engine, thread = self._engine, self._thread
-        if engine is None or thread is None:
-            return
-        with suppress(ClientClosed):
-            engine.submit(engine.shutdown)
-        await asyncio.to_thread(thread.join, self._config.close_timeout + 2)
-        if thread.is_alive():
-            log.warning("proton thread did not exit within the close timeout")
-        self._fail_outstanding(ClientClosed("client closed"))
+        try:
+            engine, thread = self._engine, self._thread
+            if engine is None or thread is None:
+                return
+            with suppress(ClientClosed):
+                engine.submit(engine.shutdown)
+            await asyncio.to_thread(thread.join, self._config.close_timeout + 2)
+            if thread.is_alive():
+                log.warning("proton thread did not exit within the close timeout")
+            self._fail_outstanding(ClientClosed("client closed"))
+        finally:
+            self._close_done.set()
 
     async def send(
         self,
@@ -528,6 +536,9 @@ class Client:
             return await outcome.future
         except asyncio.CancelledError:
             item.abandoned = True
+            # asyncio.wait does not cancel what it waits on; a future left pending
+            # stays outstanding and gets an exception nobody will retrieve.
+            outcome.future.cancel()
             with suppress(ArtemisError):
                 engine.submit(lambda: engine.forget(address, routing, item))
             raise
@@ -734,7 +745,7 @@ def _check_seconds(
     """A bad timing setting would otherwise kill the proton thread or make it
     reconnect in a tight loop."""
     low_ok = value > minimum if above_minimum else value >= minimum
-    if not (math.isfinite(value) and low_ok and value <= maximum):
+    if isinstance(value, bool) or not (math.isfinite(value) and low_ok and value <= maximum):
         bound = "above" if above_minimum else "at least"
         raise ValueError(f"{name} must be a finite number of seconds {bound} {minimum}, not {value}")
 
