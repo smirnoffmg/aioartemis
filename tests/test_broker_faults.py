@@ -4,6 +4,7 @@ import time
 from contextlib import suppress
 
 import pytest
+from proton import symbol
 
 from aioartemis import Client, ClientClosed, EngineFailed, LinkRefused, SendBacklogFull
 from fake_peer import fake_peer, free_port, url_of
@@ -147,3 +148,35 @@ async def test_send_beyond_the_backlog_limit_fails_at_once() -> None:
 def test_backlog_limit_must_be_positive() -> None:
     with pytest.raises(ValueError, match="max_pending_sends"):
         Client(["amqp://a:5672"], max_pending_sends=0)
+
+
+async def test_header_property_and_annotation_fields_are_sent() -> None:
+    with fake_peer() as peer:
+        async with Client([url_of(peer)]) as client:
+            await asyncio.wait_for(
+                client.send(
+                    "q",
+                    "x",
+                    priority=9,
+                    ttl=1.5,
+                    correlation_id="request-1",
+                    reply_to="replies",
+                    subject="order.created",
+                    content_type="application/json",
+                    group_id="customer-7",
+                    annotations={"x-opt-delivery-delay": 1000},
+                ),
+                5,
+            )
+
+    [sent] = peer.messages
+    assert sent.priority == 9
+    assert sent.ttl == 1.5
+    assert sent.correlation_id == "request-1"
+    assert sent.reply_to == "replies"
+    assert sent.subject == "order.created"
+    assert sent.content_type == "application/json"
+    assert sent.group_id == "customer-7"
+    assert sent.annotations is not None
+    assert sent.annotations == {"x-opt-delivery-delay": 1000}
+    assert all(type(key) is symbol for key in sent.annotations), "AMQP requires symbol keys"

@@ -62,6 +62,20 @@ class IncomingMessage:
             carry one; messages from other producers may have `None`.
         delivery_count: How many earlier deliveries of this message failed:
             0 on the first delivery, incremented by `nack` but not by `release`.
+        correlation_id: The AMQP correlation id, `None` if unset.
+        reply_to: The address to send a reply to, `None` if unset.
+        subject: The AMQP subject, `None` if unset.
+        content_type: The MIME type of the body, `None` if unset.
+        group_id: The AMQP group id, `None` if unset.
+        priority: The AMQP priority, 4 unless the sender set another.
+        ttl: The time to live in seconds the sender set, not the time left;
+            `None` if the message does not expire.
+        durable: Whether the sender asked the broker to persist the message.
+        annotations: The message annotations, empty if there are none. Keys
+            are strings, except the numeric ones AMQP reserves. Artemis adds
+            `x-opt-ORIG-ADDRESS`, `x-opt-ORIG-QUEUE` and `x-opt-ORIG-MESSAGE-ID`
+            to messages it moves to a dead-letter or expiry address, and
+            `x-opt-ACTUAL-EXPIRY` to expired ones.
 
     All four methods raise `DeliveryLost` if the message was already settled or
     came over a connection or subscription that is gone.
@@ -71,6 +85,15 @@ class IncomingMessage:
     properties: dict[str, Any]
     message_id: Any
     delivery_count: int
+    correlation_id: Any
+    reply_to: str | None
+    subject: str | None
+    content_type: str | None
+    group_id: str | None
+    priority: int
+    ttl: float | None
+    durable: bool
+    annotations: dict[str | int, Any]
     _client: Client
     _received: Received
 
@@ -351,9 +374,17 @@ class Client:
         body: Any,
         *,
         properties: dict[str, Any] | None = None,
-        message_id: Any = None,
+        message_id: str | bytes | uuid.UUID | int | None = None,
         durable: bool = True,
         routing: Routing = "queue",
+        priority: int | None = None,
+        ttl: float | None = None,
+        correlation_id: str | bytes | uuid.UUID | int | None = None,
+        reply_to: str | None = None,
+        subject: str | None = None,
+        content_type: str | None = None,
+        group_id: str | None = None,
+        annotations: dict[str, Any] | None = None,
     ) -> Any:
         """Send a message and wait until the broker has accepted it.
 
@@ -366,13 +397,34 @@ class Client:
             address: The Artemis address to send to.
             body: The AMQP body: `str`, `bytes`, `dict`, `list`, numbers, ...
             properties: AMQP application properties.
-            message_id: Id for consumers to deduplicate by; a UUID by default.
+            message_id: Id for consumers to deduplicate by: a `str`, `bytes`,
+                `UUID` or an `int` from 0 to 2**64 - 1; a UUID string by default.
                 Pass the same id when retrying after `ConnectionLost`. Artemis
                 itself does not deduplicate by it: for that, also set the
                 `_AMQ_DUPL_ID` property.
             durable: Ask the broker to persist the message.
             routing: `"queue"` (anycast) or `"topic"` (multicast). Decides how
                 Artemis auto-creates the address.
+            priority: AMQP priority, 4 when unset. Artemis uses 0-9 and is
+                likely to deliver higher ones first, but not ahead of messages
+                already sent to a subscription within its `prefetch`.
+            ttl: Seconds until the broker expires the message, moving it to
+                the address's expiry address or dropping it; from 0.001 to about
+                49.7 days. Artemis may clamp it to the address's
+                `min-expiry-delay` and `max-expiry-delay`. `None` never expires.
+            correlation_id: AMQP correlation id, e.g. the id of the request
+                this message answers. Same types as `message_id`.
+            reply_to: Address the receiver should reply to.
+            subject: AMQP subject.
+            content_type: MIME type of the body.
+            group_id: AMQP group id: Artemis delivers the messages of a group
+                to one subscription while it stays attached; this does not make
+                processing serial (see the delivery guarantees).
+            annotations: AMQP message annotations with string keys, for broker
+                features with no parameter of their own, e.g. the integers
+                `x-opt-delivery-delay` (ms) or `x-opt-delivery-time` (ms since
+                the epoch) to schedule delivery. Artemis ignores a delay given
+                as a string.
 
         Returns:
             The message id.
@@ -387,17 +439,45 @@ class Client:
             ClientClosed: The client was closed.
             AuthenticationFailed: The credentials were refused by every node.
             EngineFailed: The engine thread died.
-            TypeError: AMQP cannot encode the body.
+            TypeError: AMQP cannot encode the message, or an id is not a `str`,
+                `bytes`, `UUID` or `int`.
+            ValueError: `ttl`, `priority` or an `int` id is out of range.
         """
-        engine = self._usable_engine()
-        if self._max_pending_sends is not None and self._pending_sends >= self._max_pending_sends:
-            raise SendBacklogFull(f"{self._pending_sends} sends are already waiting for the broker")
         message_id = message_id if message_id is not None else str(uuid.uuid4())
-        message = Message(body=body, properties=properties, id=message_id, durable=durable)
+        _check_id("message_id", message_id)
+        if correlation_id is not None:
+            _check_id("correlation_id", correlation_id)
+        if ttl is not None and not _MIN_TTL <= ttl <= _MAX_TTL:
+            raise ValueError(f"ttl must be between {_MIN_TTL} and {_MAX_TTL} seconds, not {ttl}")
+        if priority is not None and not (isinstance(priority, int) and 0 <= priority <= 255):
+            raise ValueError(f"priority must be an integer from 0 to 255, not {priority!r}")
+        if annotations is not None and not all(type(key) is str for key in annotations):
+            raise TypeError("annotation keys must be strings")
+        optional = {
+            "priority": priority,
+            "ttl": ttl,
+            "correlation_id": correlation_id,
+            "reply_to": reply_to,
+            "subject": subject,
+            "content_type": content_type,
+            "group_id": group_id,
+            "annotations": annotations,
+        }
+        message = Message(
+            body=body,
+            properties=properties,
+            id=message_id,
+            durable=durable,
+            **{name: value for name, value in optional.items() if value is not None},
+        )
         try:
             encoded = message.encode()
         except Exception as exc:
-            raise TypeError(f"cannot encode message body {body!r}: {exc}") from exc
+            raise TypeError(f"cannot encode message: {exc}") from exc
+
+        engine = self._usable_engine()
+        if self._max_pending_sends is not None and self._pending_sends >= self._max_pending_sends:
+            raise SendBacklogFull(f"{self._pending_sends} sends are already waiting for the broker")
 
         outcome = _FutureOutcome(self)
         item = PendingSend(encoded, message_id, outcome)
@@ -481,6 +561,15 @@ class Client:
                 properties=received.properties,
                 message_id=received.message_id,
                 delivery_count=received.delivery_count,
+                correlation_id=received.correlation_id,
+                reply_to=received.reply_to,
+                subject=received.subject,
+                content_type=received.content_type,
+                group_id=received.group_id,
+                priority=received.priority,
+                ttl=received.ttl,
+                durable=received.durable,
+                annotations=received.annotations,
                 _client=self,
                 _received=received,
             )
@@ -585,3 +674,16 @@ def _call_soon(loop: asyncio.AbstractEventLoop, callback: Any, *args: Any) -> No
     # The loop may already be closed if the application exited without closing us.
     with suppress(RuntimeError):
         loop.call_soon_threadsafe(callback, *args)
+
+
+# AMQP carries a ttl as whole milliseconds in a uint; proton reads 0 as "no ttl".
+_MIN_TTL = 0.001
+_MAX_TTL = (2**32 - 1) / 1000
+
+
+def _check_id(name: str, value: Any) -> None:
+    """Proton sends an id of any other type as no id at all, without an error."""
+    if isinstance(value, bool) or not isinstance(value, str | bytes | uuid.UUID | int):
+        raise TypeError(f"{name} must be str, bytes, UUID or int, not {type(value).__name__}")
+    if isinstance(value, int) and not 0 <= value < 2**64:
+        raise ValueError(f"{name} as an int must be from 0 to 2**64 - 1, not {value}")

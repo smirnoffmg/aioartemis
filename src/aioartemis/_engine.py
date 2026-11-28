@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import itertools
 import logging
+import math
 import os
 import queue
 import random
@@ -21,7 +22,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
-from proton import Condition, Connection, Data, Delivery, Event, Handler, Link, Message, symbol
+from proton import Condition, Connection, Data, Delivery, Event, Handler, Link, Message, symbol, ulong
 from proton._handlers import ConnectionBoundEvent
 from proton._reactor import Task
 from proton.handlers import IOHandler, MessagingHandler
@@ -66,6 +67,15 @@ class Received:
     properties: dict[str, Any]
     message_id: Any
     delivery_count: int
+    correlation_id: Any
+    reply_to: str | None
+    subject: str | None
+    content_type: str | None
+    group_id: str | None
+    priority: int
+    ttl: float | None
+    durable: bool
+    annotations: dict[str | int, Any]
     subscription_id: int
     delivery_id: int
     epoch: int
@@ -413,10 +423,7 @@ class Engine(MessagingHandler):
         message: Message = event.message
         owner.deliver(
             Received(
-                body=owned(message.body),
-                properties=owned(dict(message.properties or {})),
-                message_id=owned(message.id),
-                delivery_count=message.delivery_count,
+                **message_fields(message),
                 subscription_id=owner.id,
                 delivery_id=delivery_id,
                 epoch=self._epoch,
@@ -642,6 +649,29 @@ class Engine(MessagingHandler):
     def _cancel(task: Task | None) -> None:
         if task is not None:
             task.cancel()
+
+
+def message_fields(message: Message) -> dict[str, Any]:
+    """Everything `Received` keeps of a message, copied out of proton."""
+    return {
+        "body": owned(message.body),
+        "properties": owned(dict(message.properties or {})),
+        "message_id": owned(message.id),
+        "delivery_count": message.delivery_count,
+        "correlation_id": owned(message.correlation_id),
+        "reply_to": message.reply_to,
+        "subject": message.subject,
+        # proton turns a missing content type into symbol("None")
+        "content_type": str(message.content_type) if message.content_type != "None" else None,
+        "group_id": message.group_id,
+        "priority": message.priority,
+        "ttl": None if message.ttl == math.inf else message.ttl,
+        "durable": message.durable,
+        "annotations": {
+            int(k) if isinstance(k, ulong) else str(k): owned(v)
+            for k, v in (message.annotations or {}).items()
+        },
+    }
 
 
 def owned(value: Any) -> Any:

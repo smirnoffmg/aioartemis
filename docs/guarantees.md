@@ -51,6 +51,16 @@ which also covers redeliveries.
 Order is not guaranteed. A redelivered message arrives after messages that were sent later, and
 competing consumers of one queue interleave.
 
+Artemis delivers the messages sent with one `group_id` to a single subscription while it stays
+attached. That does not make their processing serial:
+
+- when the subscription closes, or the client fails over and re-attaches it, the group moves to another
+  consumer, and the old one's unsettled messages are redelivered alongside newer ones;
+- within one subscription, up to `prefetch` messages of a group arrive before any is settled, and an
+  application that hands them to separate tasks processes them in parallel.
+
+With `routing="topic"` every subscription has a queue of its own, and grouping applies within each.
+
 ## Sending
 
 `send()` returns once the broker has **accepted** the message. If the broker refuses it, `send()` raises
@@ -93,6 +103,19 @@ that is only ever `release()`d is redelivered forever and never reaches the dead
 
 At most `prefetch` messages per subscription are delivered but not yet settled; the broker sends more as
 you settle them.
+
+## Resending a received message
+
+Every attribute of `IncomingMessage` except `delivery_count` is a `send()` parameter of the same name, so
+a message, e.g. one taken from a dead-letter queue, can be sent on by passing them through. Before you do:
+
+- **`ttl`** is the time to live the sender set, not the time left: resending starts it over.
+- **`annotations`** of a dead-lettered or expired message carry the `x-opt-ORIG-*` and
+  `x-opt-ACTUAL-EXPIRY` entries Artemis added; drop them, or they go back to the broker with the message.
+- **`_AMQ_DUPL_ID`** in `properties` makes Artemis drop the resend if the address still remembers that
+  id; remove it, or give the resend a new one.
+- AMQP fields the client neither sends nor exposes are lost: `content_encoding`, `creation_time`,
+  `user_id`, `absolute_expiry_time`, `group_sequence`, `reply_to_group_id` and delivery annotations.
 
 ## Queues and topics
 

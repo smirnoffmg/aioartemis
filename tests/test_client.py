@@ -1,6 +1,7 @@
 import asyncio
 import threading
 import traceback
+import uuid
 
 import pytest
 
@@ -20,6 +21,100 @@ async def test_roundtrip(queue_name: str, node_b: Node) -> None:
     assert msg.body == "hello"
     assert msg.properties == {"k": "v"}
     assert msg.message_id, "consumers need an id to discard duplicates"
+
+
+async def test_message_fields_survive_the_broker(queue_name: str, node_b: Node) -> None:
+    async with Client([node_b.url], **CREDENTIALS) as client, client.subscribe(queue_name) as sub:
+        await client.send(
+            queue_name,
+            "hello",
+            priority=7,
+            correlation_id="request-1",
+            reply_to="replies",
+            subject="order.created",
+            content_type="application/json",
+            group_id="customer-7",
+            annotations={"x-opt-trace": "t-1"},
+        )
+        msg = await asyncio.wait_for(sub.get(), 5)
+        await msg.accept()
+
+    assert msg.priority == 7
+    assert msg.correlation_id == "request-1"
+    assert msg.reply_to == "replies"
+    assert msg.subject == "order.created"
+    assert msg.content_type == "application/json"
+    assert msg.group_id == "customer-7"
+    assert msg.annotations["x-opt-trace"] == "t-1"
+
+
+@pytest.mark.parametrize("correlation_id", [uuid.UUID(int=7), b"\x00bin", 7])
+async def test_correlation_id_keeps_its_type(
+    correlation_id: uuid.UUID | bytes | int, queue_name: str, node_b: Node
+) -> None:
+    async with Client([node_b.url], **CREDENTIALS) as client, client.subscribe(queue_name) as sub:
+        await client.send(queue_name, "x", correlation_id=correlation_id)
+        msg = await asyncio.wait_for(sub.get(), 5)
+        await msg.accept()
+
+    assert msg.correlation_id == correlation_id
+    assert type(msg.correlation_id) is type(correlation_id)
+
+
+async def test_receiver_sees_the_ttl_the_sender_set_not_the_time_left(queue_name: str, node_b: Node) -> None:
+    async with Client([node_b.url], **CREDENTIALS) as client:
+        await client.send(queue_name, "x", ttl=60)
+        await asyncio.sleep(1.1)
+        async with client.subscribe(queue_name) as sub:
+            msg = await asyncio.wait_for(sub.get(), 5)
+            await msg.accept()
+
+    assert msg.ttl == 60
+    assert msg.durable is True
+
+
+async def test_messages_of_one_group_go_to_one_subscription(queue_name: str, node_b: Node) -> None:
+    async with (
+        asyncio.timeout(15),
+        Client([node_b.url], **CREDENTIALS) as client,
+        client.subscribe(queue_name) as first,
+        client.subscribe(queue_name) as second,
+    ):
+        for i in range(4):
+            await client.send(queue_name, i, group_id="customer-7")
+        async with asyncio.timeout(5):
+            while first.qsize() + second.qsize() < 4:
+                await asyncio.sleep(0.05)
+
+        sizes = sorted([first.qsize(), second.qsize()])
+        for sub in (first, second):
+            while not sub.empty():
+                await (await sub.get()).accept()
+
+    assert sizes == [0, 4]
+
+
+async def test_delivery_delay_annotation_holds_the_message_back(queue_name: str, node_b: Node) -> None:
+    async with Client([node_b.url], **CREDENTIALS) as client, client.subscribe(queue_name) as sub:
+        await client.send(queue_name, "later", annotations={"x-opt-delivery-delay": 2000})
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(sub.get(), 1)
+        msg = await asyncio.wait_for(sub.get(), 5)
+        await msg.accept()
+
+    assert msg.body == "later"
+
+
+async def test_expired_message_is_not_delivered(queue_name: str, node_b: Node) -> None:
+    async with Client([node_b.url], **CREDENTIALS) as client:
+        await client.send(queue_name, "stale", ttl=0.2)
+        await client.send(queue_name, "fresh")
+        await asyncio.sleep(1)
+        async with client.subscribe(queue_name) as sub:
+            msg = await asyncio.wait_for(sub.get(), 5)
+            await msg.accept()
+
+    assert msg.body == "fresh"
 
 
 async def test_prefetch_limits_unacked_messages(queue_name: str, node_b: Node) -> None:
@@ -316,6 +411,7 @@ async def test_rejected_message_goes_to_the_dead_letter_queue(queue_name: str, n
                 if dead.message_id == message_id:
                     break
         assert sub.empty(), "a rejected message is not redelivered to the queue"
+    assert dead.annotations["x-opt-ORIG-ADDRESS"] == queue_name, "the DLQ says where a message came from"
 
 
 async def test_message_nacked_too_often_goes_to_the_dead_letter_queue(queue_name: str, node_b: Node) -> None:

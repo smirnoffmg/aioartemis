@@ -8,7 +8,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any
 
-from proton import Condition, Connection, Event, Handler
+from proton import Condition, Connection, Event, Handler, Message
 from proton.handlers import MessagingHandler
 from proton.reactor import ApplicationEvent, Container, EventInjector
 
@@ -49,6 +49,7 @@ class FakePeer(MessagingHandler):
         self.connections = 0
         self.open_connections: set[Connection] = set()
         self.received: list[Any] = []
+        self.messages: list[Message] = []
         self._close_with = close_with
         self._close_after = close_after
         self._close_every = close_every
@@ -99,6 +100,7 @@ class FakePeer(MessagingHandler):
 
     def on_message(self, event: Event) -> None:
         self.received.append(event.message.body)
+        self.messages.append(event.message)
 
     def stop(self) -> None:
         """Safe to call from any thread."""
