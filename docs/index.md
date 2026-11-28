@@ -119,7 +119,7 @@ hooks run after the lifespans and find it closed.
 
 | Raised from a handler | Response |
 | --- | --- |
-| `ConnectionLost`, `SendReleased`, `SendBacklogFull`, `ClientClosed` (during shutdown) | `503`, `Retry-After: 1`; for `ConnectionLost`, the `message_id` to retry with |
+| every `RetryableError` (`SendOutcomeUnknown`, `ConnectionLost`, `SendTimedOut`, `SendReleased`, `SendBacklogFull`), and `ClientClosed` (during shutdown) | `503`, `Retry-After: 1`; for `SendOutcomeUnknown`, the `message_id` to retry with |
 | `SendRejected`, `LinkRefused`, `AuthenticationFailed`, `EngineFailed` | left to the application: `500` by default |
 
 A retry can cure the first group, not the second, which is a bug or misconfiguration. The `503` body names

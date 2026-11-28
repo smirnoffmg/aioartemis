@@ -9,7 +9,7 @@ built for running behind load balancers and failing over between nodes.
 
 - Reconnects to the next node on any connection loss, with jittered exponential backoff, and re-attaches
   senders and subscriptions.
-- At-least-once delivery with explicit outcomes: ambiguous sends raise `ConnectionLost` with the
+- At-least-once delivery with explicit outcomes: ambiguous sends raise `SendOutcomeUnknown` with the
   `message_id` to retry with; `accept`, `nack`, `release` and `reject` map to what Artemis does.
 - Built on [Qpid Proton](https://qpid.apache.org/proton/), whose event loop runs on a thread of its own,
   so heartbeats keep flowing while your event loop is busy.

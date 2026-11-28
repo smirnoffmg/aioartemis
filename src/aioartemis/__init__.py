@@ -9,9 +9,12 @@ from .errors import (
     DeliveryLost,
     EngineFailed,
     LinkRefused,
+    RetryableError,
     SendBacklogFull,
+    SendOutcomeUnknown,
     SendRejected,
     SendReleased,
+    SendTimedOut,
 )
 
 __version__ = "0.4.1"
@@ -26,9 +29,12 @@ __all__ = [
     "EngineFailed",
     "IncomingMessage",
     "LinkRefused",
+    "RetryableError",
     "SendBacklogFull",
+    "SendOutcomeUnknown",
     "SendRejected",
     "SendReleased",
+    "SendTimedOut",
     "Subscription",
     "__version__",
 ]

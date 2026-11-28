@@ -221,6 +221,8 @@ class Client:
         max_pending_sends: How many `send` calls may wait for the broker at
             once, including those queued while no node is reachable. A send
             beyond it raises `SendBacklogFull` at once. `None` removes the limit.
+        send_timeout: Seconds a `send` may take unless it passes its own
+            `timeout`. `None` lets sends wait for a node to come back forever.
 
     Raises:
         ValueError: `urls` is empty, or a setting is out of range: the timings
@@ -247,6 +249,7 @@ class Client:
         shuffle: bool = True,
         auth_retry_window: float | None = None,
         max_pending_sends: int | None = 10_000,
+        send_timeout: float | None = 30.0,
     ) -> None:
         if not urls:
             raise ValueError("at least one url is required")
@@ -261,6 +264,8 @@ class Client:
         _check_seconds("reconnect_max", reconnect_max, reconnect_base, math.inf)
         if auth_retry_window is not None:
             _check_seconds("auth_retry_window", auth_retry_window, 0, math.inf)
+        if send_timeout is not None:
+            _check_seconds("send_timeout", send_timeout, 0, math.inf, above_minimum=True)
         if any(url.startswith("amqps://") for url in urls) and not SSL.present():
             # python-qpid-proton builds without TLS, silently, when the OpenSSL headers
             # are missing; amqps:// would otherwise fail later on the engine thread.
@@ -283,6 +288,7 @@ class Client:
         self._shuffle = shuffle
         self._connect_timeout = connect_timeout
         self._max_pending_sends = max_pending_sends
+        self._send_timeout = send_timeout
         self._pending_sends = 0
         self._loop: asyncio.AbstractEventLoop | None = None
         self._engine: Engine | None = None
@@ -367,7 +373,7 @@ class Client:
         """Close the client; leaving `async with` does this. Idempotent.
 
         Sends still waiting to be transmitted fail with `ClientClosed`, sends
-        awaiting the broker's answer with `ConnectionLost`, and subscriptions
+        awaiting the broker's answer with `SendOutcomeUnknown`, and subscriptions
         with `ClientClosed`. Waits at most `close_timeout` plus two seconds.
         """
         if self._closed:
@@ -401,13 +407,16 @@ class Client:
         content_type: str | None = None,
         group_id: str | None = None,
         annotations: dict[str, Any] | None = None,
+        # Not asyncio.timeout: that cannot report the message id of a send it cut off.
+        timeout: float | None = None,  # noqa: ASYNC109
     ) -> Any:
         """Send a message and wait until the broker has accepted it.
 
         While the client is reconnecting the message waits in a local queue of at
-        most `max_pending_sends` sends; cancel the call (e.g. with
-        `asyncio.timeout`) to give up on it. A message already handed to the
-        broker cannot be recalled by cancelling.
+        most `max_pending_sends` sends. Bound a send with `timeout` rather than
+        by cancelling it: a cancelled send that was already handed to the broker
+        ends in `CancelledError` or `TimeoutError`, without the message id a
+        retry needs.
 
         Args:
             address: The Artemis address to send to.
@@ -415,7 +424,7 @@ class Client:
             properties: AMQP application properties.
             message_id: Id for consumers to deduplicate by: a `str`, `bytes`,
                 `UUID` or an `int` from 0 to 2**64 - 1; a UUID string by default.
-                Pass the same id when retrying after `ConnectionLost`. Artemis
+                Pass the same id when retrying after `SendOutcomeUnknown`. Artemis
                 itself does not deduplicate by it: for that, also set the
                 `_AMQ_DUPL_ID` property.
             durable: Ask the broker to persist the message.
@@ -441,12 +450,17 @@ class Client:
                 `x-opt-delivery-delay` (ms) or `x-opt-delivery-time` (ms since
                 the epoch) to schedule delivery. Artemis ignores a delay given
                 as a string.
+            timeout: Seconds to wait for the broker's answer; the client's
+                `send_timeout` when `None`.
 
         Returns:
             The message id.
 
         Raises:
-            ConnectionLost: The outcome is unknown; retry with the same id.
+            SendOutcomeUnknown: The outcome is unknown; retry with the same id.
+                `ConnectionLost` when the connection dropped.
+            SendTimedOut: `timeout` passed before the message was handed to the
+                broker; it was not sent.
             SendRejected: The broker refused the message.
             SendReleased: The broker did not take the message; safe to resend.
             SendBacklogFull: `max_pending_sends` sends are already waiting; this
@@ -457,7 +471,8 @@ class Client:
             EngineFailed: The engine thread died.
             TypeError: AMQP cannot encode the message, or an id is not a `str`,
                 `bytes`, `UUID` or `int`.
-            ValueError: `ttl`, `priority` or an `int` id is out of range.
+            ValueError: `timeout`, `ttl`, `priority` or an `int` id is out of
+                range.
         """
         message_id = message_id if message_id is not None else str(uuid.uuid4())
         _check_id("message_id", message_id)
@@ -467,6 +482,8 @@ class Client:
             raise ValueError(f"ttl must be between {_MIN_TTL} and {_MAX_TTL} seconds, not {ttl}")
         if priority is not None and not (isinstance(priority, int) and 0 <= priority <= 255):
             raise ValueError(f"priority must be an integer from 0 to 255, not {priority!r}")
+        if timeout is not None:
+            _check_seconds("timeout", timeout, 0, math.inf, above_minimum=True)
         if annotations is not None and not all(type(key) is str for key in annotations):
             raise TypeError("annotation keys must be strings")
         optional = {
@@ -499,7 +516,15 @@ class Client:
         item = PendingSend(encoded, message_id, outcome)
         engine.submit(lambda: engine.send(address, routing, item), outcome)
         self._pending_sends += 1
+        deadline = timeout if timeout is not None else self._send_timeout
         try:
+            if deadline is not None:
+                done, _ = await asyncio.wait({outcome.future}, timeout=deadline)
+                if not done:
+                    # The engine decides, since only it knows whether the message
+                    # has gone to the broker; if it is gone, closing fails the future.
+                    with suppress(ArtemisError):
+                        engine.submit(lambda: engine.expire(address, routing, item, deadline))
             return await outcome.future
         except asyncio.CancelledError:
             item.abandoned = True

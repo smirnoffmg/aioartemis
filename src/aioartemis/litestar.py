@@ -17,7 +17,7 @@ from litestar.status_codes import HTTP_503_SERVICE_UNAVAILABLE
 from litestar.types import ExceptionHandlersMap
 
 from .client import Client
-from .errors import ArtemisError, ClientClosed, ConnectionLost, SendBacklogFull, SendReleased
+from .errors import ArtemisError, ClientClosed, RetryableError, SendOutcomeUnknown
 
 __all__ = ["ArtemisPlugin"]
 
@@ -25,7 +25,7 @@ log = logging.getLogger(__name__)
 
 # The plugin owns the client, which it closes only on shutdown: there,
 # ClientClosed means "this instance is stopping", and another one can serve.
-_TRANSIENT: tuple[type[ArtemisError], ...] = (ConnectionLost, SendReleased, SendBacklogFull, ClientClosed)
+_TRANSIENT: tuple[type[ArtemisError], ...] = (RetryableError, ClientClosed)
 
 
 class ArtemisPlugin(InitPlugin):
@@ -41,10 +41,10 @@ class ArtemisPlugin(InitPlugin):
     lifespans have exited and find it closed.
 
     Errors that a retry can cure, raised from handlers, become
-    `503 Service Unavailable` with a `Retry-After` header: `ConnectionLost`,
-    `SendReleased`, `SendBacklogFull`, and `ClientClosed` while the application
-    shuts down. A `ConnectionLost` response carries the `message_id` to retry
-    the send with, which helps only when the HTTP caller chose that id. The
+    `503 Service Unavailable` with a `Retry-After` header: every
+    `RetryableError`, and `ClientClosed` while the application shuts down. A
+    `SendOutcomeUnknown` response carries the `message_id` to retry the send
+    with, which helps only when the HTTP caller chose that id. The
     response does not reveal broker addresses; the cause is logged as a warning
     on the `aioartemis.litestar` logger. Other broker errors (a refused message
     or link, refused credentials, a dead engine) are not retryable and are left
@@ -115,7 +115,7 @@ class ArtemisPlugin(InitPlugin):
     def _unavailable(self, request: Request[Any, Any, Any], exc: ArtemisError) -> Response[dict[str, Any]]:
         log.warning("%s %s: %s: %s", request.method, request.url.path, type(exc).__name__, exc)
         body: dict[str, Any] = {"detail": "the message broker is unavailable; retry"}
-        if isinstance(exc, ConnectionLost) and exc.message_id is not None:
+        if isinstance(exc, SendOutcomeUnknown) and exc.message_id is not None:
             body["detail"] = "the message broker may or may not have the message; retry with its message_id"
             body["message_id"] = exc.message_id
         return Response(

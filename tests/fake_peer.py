@@ -8,7 +8,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any
 
-from proton import Condition, Connection, Event, Handler, Link, Message
+from proton import Condition, Connection, Delivery, Event, Handler, Link, Message
 from proton.handlers import MessagingHandler
 from proton.reactor import ApplicationEvent, Container, EventInjector
 
@@ -30,7 +30,9 @@ class FakePeer(MessagingHandler):
     lists addresses whose links are refused the way Artemis does it: an
     attach without a terminus, then a detach carrying the error. ``credit``
     is how many messages a client may send before it waits; 0 holds every
-    send in the client's backlog until ``grant`` gives credit.
+    send in the client's backlog until ``grant`` gives credit. With
+    ``answer=False`` received messages stay unsettled, a broker that never
+    answers, until ``accept_all``.
     """
 
     def __init__(
@@ -42,8 +44,9 @@ class FakePeer(MessagingHandler):
         close_every: bool = False,
         refuse: frozenset[str] = frozenset(),
         credit: int = 10,
+        answer: bool = True,
     ) -> None:
-        super().__init__(prefetch=credit)
+        super().__init__(prefetch=credit, auto_accept=answer)
         self._injector = EventInjector()
         self.url = url
         self.connections = 0
@@ -51,6 +54,8 @@ class FakePeer(MessagingHandler):
         self.received: list[Any] = []
         self.messages: list[Message] = []
         self._receivers: list[Link] = []
+        self._unanswered: list[Delivery] = []
+        self._answer = answer
         self._close_with = close_with
         self._close_after = close_after
         self._close_every = close_every
@@ -104,6 +109,18 @@ class FakePeer(MessagingHandler):
     def on_message(self, event: Event) -> None:
         self.received.append(event.message.body)
         self.messages.append(event.message)
+        if not self._answer and event.delivery is not None:
+            self._unanswered.append(event.delivery)
+
+    def accept_all(self) -> None:
+        """Answer every message held by ``answer=False``; safe from any thread."""
+        self._injector.trigger(ApplicationEvent("accept_all"))
+
+    def on_accept_all(self, event: Event) -> None:
+        for delivery in self._unanswered:
+            delivery.update(Delivery.ACCEPTED)
+            delivery.settle()
+        self._unanswered.clear()
 
     def grant(self, credit: int) -> None:
         """Give every link a client sends on ``credit`` more; safe from any thread."""

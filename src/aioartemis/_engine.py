@@ -55,8 +55,10 @@ from .errors import (
     ConnectionLost,
     DeliveryLost,
     LinkRefused,
+    SendOutcomeUnknown,
     SendRejected,
     SendReleased,
+    SendTimedOut,
 )
 
 log = logging.getLogger("aioartemis")
@@ -121,7 +123,8 @@ class PendingSend:
     encoded: bytes
     message_id: Any
     outcome: Outcome
-    # Written by the asyncio thread on cancellation; a plain attribute store is atomic.
+    # The caller no longer waits: set by the asyncio thread on cancellation (a plain
+    # attribute store is atomic) and by the engine when the send times out.
     abandoned: bool = False
 
 
@@ -215,6 +218,8 @@ class Engine(MessagingHandler):
         self._open_timer: Task | None = None
         self._stable_timer: Task | None = None
         self._retry_timer: Task | None = None
+        self._drain_timer: Task | None = None
+        self._close_deadline = 0.0
         self._wake_pending = False
         self._online = False
         self._epoch = 0
@@ -268,6 +273,18 @@ class Engine(MessagingHandler):
         sender.pending.append(item)
         self._flush(sender)
 
+    def expire(self, address: str, routing: Routing, item: PendingSend, after: float) -> None:
+        sender = self._senders.get((address, routing))
+        if sender is None:
+            return
+        if item in sender.pending:
+            sender.pending.remove(item)
+            item.outcome.fail(SendTimedOut(f"not handed to the broker within {after}s"))
+        elif item in sender.in_flight.values():
+            unknown = SendOutcomeUnknown(f"no answer from the broker within {after}s", item.message_id)
+            item.outcome.fail(unknown)
+            item.abandoned = True
+
     def forget(self, address: str, routing: Routing, item: PendingSend) -> None:
         sender = self._senders.get((address, routing))
         if sender is not None and item in sender.pending:
@@ -318,11 +335,31 @@ class Engine(MessagingHandler):
         if self._closing:
             return
         self._closing = True
+        self._close_deadline = time.monotonic() + self._config.close_timeout
+        closed = ClientClosed("client closed")
+        for sender in self._senders.values():
+            for item in sender.pending:
+                item.outcome.fail(closed)
+            sender.pending.clear()
+        for subscription in self._subscriptions.values():
+            if subscription.link is not None:
+                self._by_link.pop(subscription.link, None)
+                subscription.link.close()
+        self._fail_subscriptions(closed)
+        if self._online and self._in_flight():
+            # Lame duck: let the broker answer what it already holds before closing.
+            self._drain_timer = self._schedule(self._config.close_timeout, self._close)
+        else:
+            self._close()
+
+    def _close(self) -> None:
+        self._cancel(self._drain_timer)
+        self._drain_timer = None
         self._fail_everything(ClientClosed("client closed"))
         connection = self._connection
         if self._online and connection is not None:
             connection.close()
-            self._schedule(self._config.close_timeout, self._stop)
+            self._schedule(max(0.0, self._close_deadline - time.monotonic()), self._stop)
         else:
             self._stop()
 
@@ -533,6 +570,7 @@ class Engine(MessagingHandler):
         self._cancel(self._open_timer)
         self._cancel(self._stable_timer)
         self._cancel(self._retry_timer)
+        self._cancel(self._drain_timer)
         if self._connection is not None:
             _abort(self._connection)
             self._connection = None
@@ -589,7 +627,7 @@ class Engine(MessagingHandler):
             for item in owner.pending:
                 item.outcome.fail(error)
             for item in owner.in_flight.values():
-                item.outcome.fail(ConnectionLost(f"outcome unknown: {error}", item.message_id))
+                item.outcome.fail(SendOutcomeUnknown(f"outcome unknown: {error}", item.message_id))
         elif isinstance(owner, _Subscription):
             self._subscriptions.pop(owner.id, None)
             if owner.opened is not None:
@@ -619,6 +657,8 @@ class Engine(MessagingHandler):
             item.outcome.ok(item.message_id)
         else:
             item.outcome.fail(error)
+        if self._drain_timer is not None and not self._in_flight():
+            self._close()
 
     def _top_up(self, subscription: _Subscription) -> None:
         link = subscription.link
@@ -644,15 +684,24 @@ class Engine(MessagingHandler):
             for item in sender.pending:
                 item.outcome.fail(error)
             for item in sender.in_flight.values():
-                item.outcome.fail(ConnectionLost(f"outcome unknown: {error}", item.message_id))
+                item.outcome.fail(SendOutcomeUnknown(f"outcome unknown: {error}", item.message_id))
             sender.pending.clear()
             sender.in_flight.clear()
+        self._fail_subscriptions(error)
+
+    def _fail_subscriptions(self, error: BaseException) -> None:
         for subscription in self._subscriptions.values():
             if subscription.opened is not None:
                 subscription.opened.fail(error)
             else:
                 subscription.fail(error)
         self._subscriptions.clear()
+
+    def _in_flight(self) -> bool:
+        """Whether a caller still waits for the broker's answer to a send."""
+        return any(
+            not item.abandoned for sender in self._senders.values() for item in sender.in_flight.values()
+        )
 
     def _schedule(self, delay: float, callback: Callable[[], None]) -> Task:
         assert self._container is not None

@@ -6,7 +6,15 @@ from contextlib import suppress
 import pytest
 from proton import symbol
 
-from aioartemis import Client, ClientClosed, EngineFailed, LinkRefused, SendBacklogFull
+from aioartemis import (
+    Client,
+    ClientClosed,
+    EngineFailed,
+    LinkRefused,
+    SendBacklogFull,
+    SendOutcomeUnknown,
+    SendTimedOut,
+)
 from fake_peer import fake_peer, free_port, url_of
 
 
@@ -211,3 +219,75 @@ async def test_client_closed_before_entering_starts_nothing() -> None:
 
         assert not proton_threads()
         assert peer.connections == 0
+
+
+async def test_send_that_times_out_waiting_for_credit_is_never_sent() -> None:
+    with fake_peer(credit=0) as peer:
+        async with Client([url_of(peer)], send_timeout=0.3) as client:
+            with pytest.raises(SendTimedOut):
+                await asyncio.wait_for(client.send("q", "timed out"), 5)
+
+            peer.grant(5)
+            await asyncio.wait_for(client.send("q", "probe"), 5)
+
+    assert peer.received == ["probe"]
+
+
+async def test_send_the_broker_does_not_answer_in_time_has_an_unknown_outcome() -> None:
+    with fake_peer(answer=False) as peer:
+        async with Client([url_of(peer)]) as client:
+            with pytest.raises(SendOutcomeUnknown) as unknown:
+                await asyncio.wait_for(client.send("q", "held", message_id="m-1", timeout=0.3), 5)
+
+    assert type(unknown.value) is SendOutcomeUnknown, "the connection did not drop"
+    assert unknown.value.message_id == "m-1", "the caller needs it to retry"
+    assert peer.received == ["held"]
+
+
+async def test_close_waits_for_the_broker_to_answer_sends_it_holds() -> None:
+    with fake_peer(answer=False) as peer:
+        client = Client([url_of(peer)], close_timeout=3)
+        await client.__aenter__()
+        sending = asyncio.create_task(client.send("q", "held", message_id="m-1"))
+        async with asyncio.timeout(5):
+            while not peer.received:
+                await asyncio.sleep(0.05)
+
+        closing = asyncio.create_task(client.aclose())
+        await asyncio.sleep(0.3)
+        assert not sending.done(), "the broker may still answer"
+        peer.accept_all()
+
+        assert await asyncio.wait_for(sending, 5) == "m-1"
+        await asyncio.wait_for(closing, 5)
+
+
+async def test_close_gives_up_on_unanswered_sends_after_close_timeout() -> None:
+    with fake_peer(answer=False) as peer:
+        client = Client([url_of(peer)], close_timeout=0.5)
+        await client.__aenter__()
+        sending = asyncio.create_task(client.send("q", "held", message_id="m-1"))
+        async with asyncio.timeout(5):
+            while not peer.received:
+                await asyncio.sleep(0.05)
+
+        started = time.monotonic()
+        await asyncio.wait_for(client.aclose(), 5)
+
+        with pytest.raises(SendOutcomeUnknown) as unknown:
+            await sending
+        assert time.monotonic() - started < 1.5
+        assert unknown.value.message_id == "m-1"
+
+
+async def test_close_does_not_wait_for_sends_the_caller_gave_up_on() -> None:
+    with fake_peer(answer=False) as peer:
+        client = Client([url_of(peer)], close_timeout=5)
+        await client.__aenter__()
+        with pytest.raises(SendOutcomeUnknown):
+            await client.send("q", "held", timeout=0.3)
+
+        started = time.monotonic()
+        await asyncio.wait_for(client.aclose(), 10)
+
+    assert time.monotonic() - started < 1

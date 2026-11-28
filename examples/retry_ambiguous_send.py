@@ -1,10 +1,10 @@
 """Retry a send whose outcome is unknown, without creating an undetectable duplicate.
 
-`ConnectionLost` means the broker may or may not have the message. Sending it
+`SendOutcomeUnknown` means the broker may or may not have the message. Sending it
 again is right, but only with the same `message_id`, so that consumers can
-recognise the second copy. `SendReleased` means the broker did not take the
-message at all, so retrying it is plainly safe. `SendRejected` is not retried:
-the broker refused the message and would refuse it again.
+recognise the second copy. The other `RetryableError`s mean the message was not
+taken at all, so retrying is plainly safe. Anything else, such as `SendRejected`,
+is not retried: the broker would refuse the message again.
 """
 
 import asyncio
@@ -12,7 +12,7 @@ import os
 import uuid
 from typing import Any
 
-from aioartemis import Client, ConnectionLost, SendReleased
+from aioartemis import Client, RetryableError
 
 URLS = os.environ.get("ARTEMIS_URLS", "amqp://localhost:5672,amqp://localhost:5673").split(",")
 USER = os.environ.get("ARTEMIS_USER", "artemis")
@@ -23,10 +23,10 @@ async def send_reliably(client: Client, address: str, body: Any, *, attempts: in
     message_id = str(uuid.uuid4())
     for attempt in range(1, attempts + 1):
         try:
-            # While no node is reachable a send waits; bound how long one attempt may wait.
-            async with asyncio.timeout(30):
-                return await client.send(address, body, message_id=message_id)
-        except (ConnectionLost, SendReleased) as error:
+            # A timeout of the send's own, not asyncio.timeout: only this one keeps
+            # the outcome apart from "not sent".
+            return await client.send(address, body, message_id=message_id, timeout=30)
+        except RetryableError as error:
             if attempt == attempts:
                 raise
             print(f"attempt {attempt} failed ({error}); retrying {message_id}")

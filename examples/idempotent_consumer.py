@@ -63,7 +63,7 @@ def apply(db: sqlite3.Connection, message: IncomingMessage) -> bool:
 
 async def produce(client: Client) -> None:
     await client.send(ADDRESS, {"account": "alice", "amount": 10}, message_id="deposit-1")
-    # A retried send after ConnectionLost: same id, so it is a duplicate, not a second deposit.
+    # A retried send after SendOutcomeUnknown: same id, so it is a duplicate, not a second deposit.
     await client.send(ADDRESS, {"account": "alice", "amount": 10}, message_id="deposit-1")
     await client.send(ADDRESS, {"account": "bob", "amount": 5, "flaky": True}, message_id="deposit-2")
     await client.send(ADDRESS, "garbage", message_id="deposit-3")

@@ -17,12 +17,13 @@ from aioartemis import (
     AuthenticationFailed,
     Client,
     ClientClosed,
-    ConnectionLost,
     EngineFailed,
     LinkRefused,
     SendBacklogFull,
+    SendOutcomeUnknown,
     SendRejected,
     SendReleased,
+    SendTimedOut,
 )
 from aioartemis.litestar import ArtemisPlugin
 from fake_peer import FakePeer, fake_peer, free_port, url_of
@@ -45,10 +46,11 @@ async def node(artemis: NamedDependency[Client]) -> dict[str, Any]:
 
 SECRET = "amqp://secret-node:5672"
 TRANSIENT = [
-    ConnectionLost(f"lost {SECRET}", message_id="m-1"),
+    SendOutcomeUnknown(f"lost {SECRET}", message_id="m-1"),
     SendReleased(f"released by {SECRET}"),
     SendBacklogFull(f"backlog full for {SECRET}"),
     ClientClosed(f"client of {SECRET} closed"),
+    SendTimedOut(f"no node of {SECRET} reachable in time"),
 ]
 PERMANENT = [
     SendRejected(f"rejected by {SECRET}"),
@@ -167,7 +169,7 @@ def teapot(request: Request[Any, Any, Any], exc: Exception) -> Response[str]:
     return Response("mine", status_code=418)
 
 
-@pytest.mark.parametrize("registered", [ConnectionLost, ArtemisError], ids=lambda c: c.__name__)
+@pytest.mark.parametrize("registered", [SendOutcomeUnknown, ArtemisError], ids=lambda c: c.__name__)
 async def test_application_handlers_for_broker_errors_take_precedence(
     peer: FakePeer, registered: type[Exception]
 ) -> None:

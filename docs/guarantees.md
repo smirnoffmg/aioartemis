@@ -11,21 +11,22 @@ more than once and out of order. Write consumers so that processing the same mes
 2. **`accept()` does not wait for the broker.** It settles the message locally and queues the outcome;
    if the connection drops before the broker sees it, the broker redelivers the message. A successful
    `accept()` is not proof that the broker will not deliver the message again.
-3. **Retried sends.** When the connection drops after a message was handed to the broker but before the
-   broker answered, `send()` raises `ConnectionLost`: the message may or may not have arrived. If you
-   send it again, it may arrive twice.
+3. **Retried sends.** When a message was handed to the broker but the broker did not answer, because the
+   connection dropped (`ConnectionLost`), the client closed or the send timed out, `send()` raises
+   `SendOutcomeUnknown`: the message may or may not have arrived. If you send it again, it may arrive
+   twice.
 
 ## Deduplicating
 
 Every message sent with aioartemis carries a `message_id`, a UUID unless you pass your own. `send()`
-returns it and `ConnectionLost.message_id` carries it, so a retry can reuse the same id:
+returns it and `SendOutcomeUnknown.message_id` carries it, so a retry can reuse the same id:
 
 ```python
-from aioartemis import ConnectionLost
+from aioartemis import SendOutcomeUnknown
 
 try:
     await client.send("orders", order, message_id=order["id"])
-except ConnectionLost as lost:
+except SendOutcomeUnknown as lost:
     await client.send("orders", order, message_id=lost.message_id)
 ```
 
@@ -68,9 +69,18 @@ With `routing="topic"` every subscription has a queue of its own, and grouping a
 
 While no node is reachable, sends wait in a local queue and go out once the client has reconnected. At
 most `max_pending_sends` sends (10,000 by default) wait for the broker at once, queued or already handed
-over; one more raises `SendBacklogFull` at once, without sending anything. Cancel a call, e.g. with
-`asyncio.timeout`, to give up on a message. Cancelling does not recall a message that has already been
-handed to the broker.
+over; one more raises `SendBacklogFull` at once, without sending anything.
+
+Every send gives up after `timeout` seconds, the client's `send_timeout` (30 by default) unless the call
+passes its own. A message still in the local queue then is removed from it and `send()` raises
+`SendTimedOut`: it was not sent. A message already handed to the broker cannot be recalled, so `send()`
+raises `SendOutcomeUnknown` with its `message_id`. Use `timeout` rather than `asyncio.timeout` or
+cancelling the call: those end in `TimeoutError` or `CancelledError`, which cannot say whether the
+message went out, nor carry its id.
+
+`aclose()` fails the sends still in the local queue with `ClientClosed`, then waits up to `close_timeout`
+for the broker to answer the ones it holds, and only then closes the connection. Sends the broker does not
+answer in time raise `SendOutcomeUnknown`.
 
 ## Settling received messages
 

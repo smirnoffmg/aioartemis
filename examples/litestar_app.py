@@ -41,10 +41,9 @@ from aioartemis import (
     ArtemisError,
     Client,
     ClientClosed,
-    ConnectionLost,
     DeliveryLost,
-    SendBacklogFull,
-    SendReleased,
+    RetryableError,
+    SendOutcomeUnknown,
 )
 
 URLS = os.environ.get("ARTEMIS_URLS", "amqp://localhost:5672,amqp://localhost:5673").split(",")
@@ -120,7 +119,7 @@ def broker_unavailable(request: Request[Any, Any, Any], exc: ArtemisError) -> Re
     # The cause goes to the log, not to the caller: it names broker addresses.
     log.warning("%s %s: %s: %s", request.method, request.url.path, type(exc).__name__, exc)
     body: dict[str, Any] = {"detail": "the message broker is unavailable; retry"}
-    if isinstance(exc, ConnectionLost):
+    if isinstance(exc, SendOutcomeUnknown):
         body["detail"] = "the message broker may or may not have the message; retry with its message_id"
         body["message_id"] = exc.message_id
     return Response(body, status_code=HTTP_503_SERVICE_UNAVAILABLE, headers={"Retry-After": "1"})
@@ -137,7 +136,7 @@ app = Litestar(
     dependencies={"artemis": Provide(provide_artemis, sync_to_thread=False)},
     exception_handlers={
         # ClientClosed: the client is closed only on shutdown; another instance can serve.
-        **dict.fromkeys([ConnectionLost, SendReleased, SendBacklogFull, ClientClosed], broker_unavailable),
+        **dict.fromkeys([RetryableError, ClientClosed], broker_unavailable),
         TimeoutError: broker_timed_out,
     },
 )

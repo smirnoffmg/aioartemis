@@ -14,10 +14,18 @@ class ArtemisError(Exception):
     """Base class of the errors this library raises."""
 
 
-class ConnectionLost(ArtemisError):
-    """The outcome of a send is unknown: the connection dropped (or the client was
-    closed) after the message was handed to the broker but before the broker
-    settled it. It may or may not have been delivered.
+class RetryableError(ArtemisError):
+    """Base class of the errors a later retry of the same call can cure; catch it
+    to retry, and leave every other `ArtemisError` alone. Retry after a delay:
+    most of them come from a broker that is unreachable or overloaded."""
+
+
+class SendOutcomeUnknown(RetryableError):
+    """The outcome of a send is unknown: the message was handed to the broker, but
+    the broker did not answer. It may or may not have been delivered. Raised as
+    `ConnectionLost` when the connection dropped; as this class itself when the
+    broker detached the address's link, the client was closed, or the send timed
+    out, with the cause in the message.
 
     Retry with the same `message_id` so that consumers can discard the duplicate.
 
@@ -30,17 +38,28 @@ class ConnectionLost(ArtemisError):
         self.message_id = message_id
 
 
+class ConnectionLost(SendOutcomeUnknown):
+    """The connection dropped after the message was handed to the broker and
+    before the broker answered. The client reconnects by itself; a retry goes out
+    over the new connection, possibly to another node."""
+
+
+class SendTimedOut(RetryableError):
+    """The send timed out before the message was handed to the broker, typically
+    because no node was reachable; it was not sent, so sending it again is safe."""
+
+
 class SendRejected(ArtemisError):
     """The broker refused the message; the reason is in the error text. Resending
     it unchanged will most likely fail the same way."""
 
 
-class SendReleased(ArtemisError):
+class SendReleased(RetryableError):
     """The broker did not process the message and did not deliver it; it is safe
     to send it again."""
 
 
-class SendBacklogFull(ArtemisError):
+class SendBacklogFull(RetryableError):
     """`max_pending_sends` sends are already waiting for the broker, typically
     because no node is reachable; this one was not queued, so nothing was sent.
 

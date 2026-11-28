@@ -30,6 +30,11 @@ async def test_ttl_at_the_limits_is_accepted(ttl: float) -> None:
         await send(ttl=ttl)
 
 
+async def test_timeout_must_be_positive() -> None:
+    with pytest.raises(ValueError, match="timeout"):
+        await send(timeout=0)
+
+
 @pytest.mark.parametrize("priority", [-1, 256])
 async def test_priority_out_of_range_is_refused(priority: int) -> None:
     with pytest.raises(ValueError, match="priority"):

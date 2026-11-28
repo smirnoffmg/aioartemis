@@ -16,7 +16,7 @@ import signal
 import uuid
 from contextlib import suppress
 
-from aioartemis import Client, ConnectionLost
+from aioartemis import Client, SendOutcomeUnknown
 
 URLS = os.environ.get("ARTEMIS_URLS", "amqp://localhost:5672,amqp://localhost:5673").split(",")
 USER = os.environ.get("ARTEMIS_USER", "artemis")
@@ -39,7 +39,7 @@ async def main() -> None:
                 try:
                     await client.send("examples.heartbeat", n, message_id=message_id)
                     break
-                except ConnectionLost:
+                except SendOutcomeUnknown:
                     print("outcome unknown, retrying", message_id)
             print(f"sent {n} via {client.connected_url}")
             n += 1

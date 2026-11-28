@@ -18,7 +18,7 @@ pip install "aioartemis[litestar]>=0.3" uvicorn # the Litestar examples
 | Script | Shows |
 | --- | --- |
 | [send_and_receive.py](send_and_receive.py) | Sending to a queue and consuming with `accept()` |
-| [retry_ambiguous_send.py](retry_ambiguous_send.py) | Retrying after `ConnectionLost` with the same `message_id` |
+| [retry_ambiguous_send.py](retry_ambiguous_send.py) | Retrying after `SendOutcomeUnknown` with the same `message_id` |
 | [idempotent_consumer.py](idempotent_consumer.py) | Deduplicating by `message_id` in the same transaction as the effect; `nack()` for a temporary failure, `reject()` for a message that can never be processed |
 | [graceful_shutdown.py](graceful_shutdown.py) | Stopping on Ctrl+C or SIGTERM and `release()`ing the message in progress |
 | [failover.py](failover.py) | Moving between nodes while you stop and start them |
